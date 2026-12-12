@@ -635,6 +635,11 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
         <video
           ref={videoRef}
           playsInline
+          poster={
+            data.thumbnail
+              ? `/api/proxy?url=${encodeURIComponent(data.thumbnail)}&ref=${encodeURIComponent(data.referer || '')}`
+              : undefined
+          }
           onPlay={() => setIsPlaying(true)}
           onPause={() => setIsPlaying(false)}
           onWaiting={() => setIsBuffering(true)}

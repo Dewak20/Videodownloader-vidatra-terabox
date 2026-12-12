@@ -61,6 +61,14 @@ function splitFileSelector(rawUrl: string): { shareUrl: string; fid: string | nu
   return { shareUrl, fid: fidMatch ? fidMatch[1] : null };
 }
 
+function absoluteTeravideoUrl(raw: string): string | undefined {
+  const v = String(raw || '').trim();
+  if (!v) return undefined;
+  if (/^https?:/i.test(v)) return v;
+  if (v.startsWith('//')) return `https:${v}`;
+  return `https://teravideo.in/terabox-api/${v.replace(/^\/+/, '')}`;
+}
+
 function teravideoMasterUrl(file: any): string {
   let masterUrl: string = file?.masterUrl || file?.master_url || '';
   if (masterUrl && !/^https?:/i.test(masterUrl)) {
@@ -149,13 +157,13 @@ export async function extractTerabox(rawUrl: string): Promise<StreamExtractResul
           name: String(f.name || f.server_filename || `Video ${f.fs_id}`),
           sizeLabel: f.sizeFormatted || undefined,
           duration: Number(f.duration) || undefined,
-          thumbnail: f.thumbnail || undefined,
+          thumbnail: absoluteTeravideoUrl(f.thumbnail || f.thumb || ''),
           folderPath: f.folder_path || undefined,
           url: `${shareUrl}#fid=${f.fs_id}`,
         }));
 
       const title = activeFile.name || d.title || `TeraBox_${key}`;
-      const thumbnail = activeFile.thumbnail || '';
+      const thumbnail = absoluteTeravideoUrl(activeFile.thumbnail || activeFile.thumb || '') || '';
       const duration = activeFile.duration || 0;
       const masterUrl = teravideoMasterUrl(activeFile);
 
