@@ -169,6 +169,7 @@ export default function HomePage() {
         {extractData && (
           <div ref={playerSectionRef} className="animate-in fade-in slide-in-from-bottom-4 duration-500">
             <ModernStreamPlayer
+              key={extractData.url || extractData.streamingUrl}
               data={extractData}
               onOpenDownload={() => setShowDownloadCard((prev) => !prev)}
             />
@@ -188,6 +189,7 @@ export default function HomePage() {
             {showDownloadCard && (
               <div className="w-full max-w-4xl mx-auto mt-6 animate-in fade-in slide-in-from-top-2 duration-300">
                 <VideoPreviewCard
+                  key={extractData.url || extractData.streamingUrl}
                   data={extractData}
                   onDownloadFinished={handleDownloadFinished}
                 />

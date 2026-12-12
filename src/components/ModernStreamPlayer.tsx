@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import Hls from 'hls.js';
 import {
   Play,
@@ -30,9 +30,22 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
   data,
   onOpenDownload,
 }) => {
+  // With several variants, start on "Auto" (the master playlist) so hls.js can
+  // adapt to the connection instead of forcing the heaviest quality.
+  const playerQualities = useMemo<QualityOption[]>(() => {
+    const list = data.qualities || [];
+    const master = data.streamingUrl;
+    if (list.length > 1 && master && !list.some((q) => q.url === master)) {
+      return [{ label: 'Auto', resolution: 'Auto', bandwidth: 0, url: master }, ...list];
+    }
+    return list;
+  }, [data.qualities, data.streamingUrl]);
+
   const [selectedQuality, setSelectedQuality] = useState<QualityOption | null>(
-    data.qualities && data.qualities.length > 0 ? data.qualities[0] : null
+    playerQualities.length > 0 ? playerQualities[0] : null
   );
+  /** Fresh URL after the original signed link expired (see refreshStream) */
+  const [urlOverride, setUrlOverride] = useState<string | null>(null);
 
   // Player state
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -55,9 +68,53 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  /** Where to continue after a reload / quality switch / link refresh */
+  const resumeAtRef = useRef<number>(0);
+  const refreshAttemptsRef = useRef<number>(0);
+  const isRefreshingRef = useRef<boolean>(false);
 
   // Stream URL to load
-  const streamUrl = selectedQuality?.url || data.streamingUrl;
+  const streamUrl = urlOverride || selectedQuality?.url || data.streamingUrl;
+
+  const rememberPosition = () => {
+    const v = videoRef.current;
+    if (v && v.currentTime > 1) resumeAtRef.current = v.currentTime;
+  };
+
+  /**
+   * Signed stream links (Vidara / TeraBox) expire. Re-extract the original link,
+   * pick the same quality again and continue from the current position.
+   */
+  const refreshStream = async (): Promise<boolean> => {
+    if (isRefreshingRef.current || !data.url || refreshAttemptsRef.current >= 2) return false;
+    isRefreshingRef.current = true;
+    refreshAttemptsRef.current++;
+    rememberPosition();
+    try {
+      const res = await fetch('/api/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: data.url }),
+      });
+      const fresh = await res.json();
+      if (!res.ok || !fresh.success) return false;
+      const sameQuality =
+        selectedQuality && selectedQuality.label !== 'Auto'
+          ? fresh.qualities?.find((q: QualityOption) => q.label === selectedQuality.label)
+          : null;
+      const nextUrl = sameQuality?.url || fresh.streamingUrl || fresh.qualities?.[0]?.url;
+      if (!nextUrl) return false;
+      setLoadError(false);
+      setIsBuffering(true);
+      setUrlOverride(nextUrl);
+      setReloadKey((k) => k + 1);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      isRefreshingRef.current = false;
+    }
+  };
 
   // Initialize Hls.js with high-performance buffer settings
   useEffect(() => {
@@ -72,11 +129,27 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
     video.removeAttribute('src');
     video.load();
     let networkRetryCount = 0;
+    const startAt = resumeAtRef.current;
+    const seekToResume = () => {
+      if (startAt > 1 && Math.abs(video.currentTime - startAt) > 2) {
+        try {
+          video.currentTime = startAt;
+        } catch {
+          // ignore
+        }
+      }
+    };
 
     if (data.streamType === 'mp4' || /\.mp4(\?|$)/i.test(streamUrl)) {
       video.src = proxiedUrl;
+      video.addEventListener('loadedmetadata', seekToResume, { once: true });
+      const onMp4Error = () => {
+        // Usually an expired direct link
+        refreshStream().then((ok) => !ok && setLoadError(true));
+      };
+      video.addEventListener('error', onMp4Error, { once: true });
       video.play().catch(() => {});
-      return;
+      return () => video.removeEventListener('error', onMp4Error);
     }
 
     if (Hls.isSupported()) {
@@ -94,13 +167,22 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
         maxBufferHole: 0.5, // Gracefully jump small gaps without stall
         nudgeOffset: 0.2,
         nudgeMaxRetry: 5,
+        startPosition: startAt > 1 ? startAt : -1,
+        // Adaptive start: begin at a level the connection can sustain
+        startLevel: -1,
+        capLevelToPlayerSize: true,
+        abrEwmaDefaultEstimate: 1_500_000,
         // ---- Connection resilience: tolerate flaky networks ----
+        // A stalled fragment is abandoned after 20s and retried quickly instead
+        // of freezing playback for 40s.
         manifestLoadingTimeOut: 15000,
         manifestLoadingMaxRetry: 4,
         levelLoadingTimeOut: 15000,
         levelLoadingMaxRetry: 4,
-        fragLoadingTimeOut: 40000,
-        fragLoadingMaxRetry: 8,
+        fragLoadingTimeOut: 20000,
+        fragLoadingMaxRetry: 6,
+        fragLoadingRetryDelay: 500,
+        fragLoadingMaxRetryTimeout: 4000,
         xhrSetup: (xhr) => {
           xhr.withCredentials = false;
         },
@@ -127,6 +209,8 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         // Successful playback resets the fatal-error retry budget
         networkRetryCount = 0;
+        refreshAttemptsRef.current = 0;
+        resumeAtRef.current = 0;
       });
 
       hls.on(Hls.Events.ERROR, (_event, errorData) => {
@@ -134,6 +218,12 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
 
         switch (errorData.type) {
           case Hls.ErrorTypes.NETWORK_ERROR: {
+            const httpCode = (errorData.response as { code?: number } | undefined)?.code || 0;
+            // 401/403/404/410 on a signed link means it expired — fetch a fresh one
+            if ([401, 403, 404, 410].includes(httpCode)) {
+              refreshStream().then((ok) => !ok && setLoadError(true));
+              break;
+            }
             // Connection dropped mid-stream — retry with backoff instead of giving up
             networkRetryCount++;
             if (networkRetryCount <= 5) {
@@ -146,7 +236,7 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
                 }
               }, delay);
             } else {
-              setLoadError(true);
+              refreshStream().then((ok) => !ok && setLoadError(true));
             }
             break;
           }
@@ -171,10 +261,88 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
         hlsRef.current = null;
       };
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      // iOS Safari native HLS
       video.src = proxiedUrl;
+      video.addEventListener('loadedmetadata', seekToResume, { once: true });
+      const onNativeError = () => {
+        refreshStream().then((ok) => !ok && setLoadError(true));
+      };
+      video.addEventListener('error', onNativeError, { once: true });
       video.play().catch(() => {});
+      return () => video.removeEventListener('error', onNativeError);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [streamUrl, data.streamType, data.referer, reloadKey]);
+
+  // Stall watchdog: if playback should be running but the clock has not moved,
+  // escalate: kick the loader -> skip a buffer hole -> reload at the same spot.
+  useEffect(() => {
+    let lastTime = -1;
+    let stuckSince = 0;
+    let stage = 0;
+
+    const timer = setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.paused || video.ended || video.seeking || loadError) {
+        stuckSince = 0;
+        stage = 0;
+        lastTime = video?.currentTime ?? -1;
+        return;
+      }
+
+      if (video.currentTime !== lastTime) {
+        lastTime = video.currentTime;
+        stuckSince = 0;
+        stage = 0;
+        return;
+      }
+
+      const now = Date.now();
+      if (!stuckSince) {
+        stuckSince = now;
+        return;
+      }
+      const stuckFor = now - stuckSince;
+      const hls = hlsRef.current;
+
+      if (stage === 0 && stuckFor > 6000) {
+        stage = 1;
+        try {
+          hls?.startLoad(video.currentTime);
+        } catch {
+          // ignore
+        }
+      } else if (stage === 1 && stuckFor > 12000) {
+        stage = 2;
+        // Jump over a gap to the next buffered range, or nudge forward slightly
+        const b = video.buffered;
+        let target = video.currentTime + 0.5;
+        for (let i = 0; i < b.length; i++) {
+          if (b.start(i) > video.currentTime) {
+            target = b.start(i) + 0.1;
+            break;
+          }
+        }
+        try {
+          video.currentTime = target;
+        } catch {
+          // ignore
+        }
+      } else if (stage === 2 && stuckFor > 20000) {
+        stage = 3;
+        rememberPosition();
+        setIsBuffering(true);
+        setReloadKey((k) => k + 1);
+      } else if (stage === 3 && stuckFor > 35000) {
+        stage = 4;
+        // Still nothing: the signed link has probably expired
+        refreshStream().then((ok) => !ok && setLoadError(true));
+      }
+    }, 2000);
+
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadError]);
 
   // Handle Play/Pause
   const togglePlay = () => {
@@ -343,6 +511,8 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
 
   // Restart the stream after a fatal load error or manual retry
   const handleReload = () => {
+    rememberPosition();
+    refreshAttemptsRef.current = 0;
     setLoadError(false);
     setIsBuffering(true);
     setReloadKey((k) => k + 1);
@@ -663,16 +833,21 @@ export const ModernStreamPlayer: React.FC<ModernStreamPlayerProps> = ({
               </div>
 
               {/* Quality Selector */}
-              {data.qualities && data.qualities.length > 1 && (
+              {playerQualities.length > 1 && (
                 <select
                   value={selectedQuality?.url || ''}
                   onChange={(e) => {
-                    const q = data.qualities?.find((item) => item.url === e.target.value);
-                    if (q) setSelectedQuality(q);
+                    const q = playerQualities.find((item) => item.url === e.target.value);
+                    if (q) {
+                      // Keep watching from the same spot after a quality change
+                      rememberPosition();
+                      setUrlOverride(null);
+                      setSelectedQuality(q);
+                    }
                   }}
                   className="bg-black/60 border border-white/10 text-white text-[11px] sm:text-xs font-semibold rounded-lg px-1.5 sm:px-2 py-2 sm:py-1 max-w-[90px] sm:max-w-none outline-none cursor-pointer hover:border-blue-500 transition-colors"
                 >
-                  {data.qualities.map((q, idx) => (
+                  {playerQualities.map((q, idx) => (
                     <option key={idx} value={q.url} className="bg-surface text-white">
                       {q.label}
                     </option>

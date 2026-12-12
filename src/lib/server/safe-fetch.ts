@@ -59,6 +59,11 @@ function isBlockedIp(ip: string): boolean {
   return true;
 }
 
+// Hosts already verified as public, so every HLS segment does not pay for a
+// fresh DNS lookup (a video can have hundreds of segments on the same CDN host).
+const verifiedHosts = new Map<string, number>();
+const VERIFIED_HOST_TTL_MS = 5 * 60_000;
+
 /**
  * Only allow http(s) URLs that resolve to public internet addresses, so the
  * proxy cannot be pointed at localhost, the LAN or cloud metadata endpoints.
@@ -83,6 +88,11 @@ export async function assertPublicUrl(raw: string): Promise<URL> {
     throw new BlockedUrlError('Local hosts are not allowed');
   }
 
+  const cachedUntil = verifiedHosts.get(host);
+  if (cachedUntil && cachedUntil > Date.now()) {
+    return url;
+  }
+
   const addresses = isIP(host)
     ? [host]
     : (await lookup(host, { all: true }).catch(() => [])).map((a) => a.address);
@@ -94,6 +104,8 @@ export async function assertPublicUrl(raw: string): Promise<URL> {
     throw new BlockedUrlError('Private or reserved network addresses are not allowed');
   }
 
+  if (verifiedHosts.size > 500) verifiedHosts.clear();
+  verifiedHosts.set(host, Date.now() + VERIFIED_HOST_TTL_MS);
   return url;
 }
 
