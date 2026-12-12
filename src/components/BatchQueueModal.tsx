@@ -24,6 +24,8 @@ import { formatBytes, formatSpeed } from '@/lib/utils';
 
 interface BatchQueueModalProps {
   isOpen: boolean;
+  /** Links to put in the textarea when the modal opens (e.g. every video of a folder) */
+  prefillText?: string;
   onClose: () => void;
   onSelectResult?: (data: StreamExtractResult) => void;
   onDownloadFinished?: (item: {
@@ -56,6 +58,7 @@ export interface BatchItem {
 
 export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
   isOpen,
+  prefillText,
   onClose,
   onSelectResult,
   onDownloadFinished,
@@ -71,6 +74,13 @@ export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
   const abortControllerRef = useRef<AbortController | null>(null);
   const isPausedRef = useRef<boolean>(false);
   const isCancelledRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (isOpen && prefillText && !isProcessing) {
+      setRawInput(prefillText);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, prefillText]);
 
   // Parse links from textarea
   const extractUrls = (text: string): string[] => {

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { parseMasterM3u8, parseMediaPlaylist } from '@/lib/server/hls-parser';
 import { formatBytes } from '@/lib/utils';
+import { BROWSER_UA, BlockedUrlError, safeFetch } from '@/lib/server/safe-fetch';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -10,17 +11,16 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { url, referer } = body;
 
-    if (!url) {
+    if (!url || typeof url !== 'string') {
       return NextResponse.json({ success: false, error: 'URL is required.' }, { status: 400 });
     }
 
     const headers: Record<string, string> = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'User-Agent': BROWSER_UA,
     };
     if (referer) headers['Referer'] = referer;
 
-    const res = await fetch(url, { headers, cache: 'no-store' });
+    const res = await safeFetch(url, { headers, cache: 'no-store' });
     if (!res.ok) {
       return NextResponse.json(
         { success: false, error: `Failed to fetch playlist (HTTP ${res.status})` },
@@ -42,7 +42,7 @@ export async function POST(req: NextRequest) {
       // Pick highest variant to get segment estimate if available
       if (variants.length > 0) {
         const topVariantUrl = variants[0].url;
-        const mediaRes = await fetch(topVariantUrl, { headers, cache: 'no-store' });
+        const mediaRes = await safeFetch(topVariantUrl, { headers, cache: 'no-store' });
         if (mediaRes.ok) {
           const mediaText = await mediaRes.text();
           const parsedMedia = parseMediaPlaylist(mediaText, topVariantUrl);
@@ -83,6 +83,9 @@ export async function POST(req: NextRequest) {
       duration: parsed.totalDuration,
     });
   } catch (err: any) {
+    if (err instanceof BlockedUrlError) {
+      return NextResponse.json({ success: false, error: err.message }, { status: 403 });
+    }
     console.error('API /resolve-hls error:', err);
     return NextResponse.json(
       { success: false, error: err?.message || 'Error resolving playlist.' },

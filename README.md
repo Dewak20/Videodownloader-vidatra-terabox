@@ -41,6 +41,22 @@
 
 ---
 
+## 🔒 Kunci Password (opsional, disarankan)
+
+Isi environment variable `APP_PASSWORD` (Vercel → Project → Settings → Environment Variables), lalu redeploy.
+Seluruh aplikasi, termasuk `/api/proxy`, hanya bisa dibuka setelah memasukkan password di `/login`.
+Tanpa `APP_PASSWORD`, aplikasi tetap terbuka untuk siapa saja yang tahu link-nya.
+
+`/api/proxy` dan `/api/resolve-hls` hanya menerima URL http/https ke alamat internet publik
+(localhost, jaringan lokal, dan alamat metadata cloud ditolak).
+
+## 📁 Link Folder TeraBox
+
+Link folder TeraBox menampilkan daftar semua video di dalamnya: klik salah satu untuk memutar,
+atau **Download semua** untuk memasukkan semuanya ke antrean batch.
+
+---
+
 ## 💻 Cara Menjalankan
 
 ### 1. Install Dependencies

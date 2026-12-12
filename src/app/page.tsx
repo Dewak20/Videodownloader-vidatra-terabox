@@ -9,7 +9,8 @@ import { FeatureHighlights } from '@/components/FeatureHighlights';
 import { DownloadHistory } from '@/components/DownloadHistory';
 import { BatchQueueModal } from '@/components/BatchQueueModal';
 import { Footer } from '@/components/Footer';
-import { StreamExtractResult, DownloadHistoryItem } from '@/types';
+import { FolderFileList } from '@/components/FolderFileList';
+import { StreamExtractResult, DownloadHistoryItem, FolderFile } from '@/types';
 import { AlertCircle, X, Download } from 'lucide-react';
 
 export default function HomePage() {
@@ -19,6 +20,8 @@ export default function HomePage() {
   const [isBatchOpen, setIsBatchOpen] = useState<boolean>(false);
   const [showDownloadCard, setShowDownloadCard] = useState<boolean>(false);
   const [historyItems, setHistoryItems] = useState<DownloadHistoryItem[]>([]);
+  const [loadingFileId, setLoadingFileId] = useState<string | null>(null);
+  const [batchPrefill, setBatchPrefill] = useState<string>('');
 
   const playerSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -76,6 +79,37 @@ export default function HomePage() {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  // Switch to another video inside the same folder without clearing the page
+  const handleSelectFolderFile = async (file: FolderFile) => {
+    if (loadingFileId) return;
+    setLoadingFileId(file.id);
+    setErrorMessage(null);
+    try {
+      const res = await fetch('/api/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: file.url }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setErrorMessage(data.error || 'Gagal membuka video ini dari folder.');
+        return;
+      }
+      setExtractData(data);
+      setShowDownloadCard(false);
+      playerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Network error while contacting extraction server.');
+    } finally {
+      setLoadingFileId(null);
+    }
+  };
+
+  const handleDownloadFolder = (files: FolderFile[]) => {
+    setBatchPrefill(files.map((f) => f.url).join('\n'));
+    setIsBatchOpen(true);
   };
 
   const handleDownloadFinished = (item: {
@@ -139,6 +173,17 @@ export default function HomePage() {
               onOpenDownload={() => setShowDownloadCard((prev) => !prev)}
             />
 
+            {extractData.files && extractData.files.length > 1 && (
+              <FolderFileList
+                title={extractData.folderTitle || 'Folder'}
+                files={extractData.files}
+                activeFileId={extractData.activeFileId}
+                loadingFileId={loadingFileId}
+                onSelect={handleSelectFolderFile}
+                onDownloadAll={handleDownloadFolder}
+              />
+            )}
+
             {/* Optional Collapsible Download Panel */}
             {showDownloadCard && (
               <div className="w-full max-w-4xl mx-auto mt-6 animate-in fade-in slide-in-from-top-2 duration-300">
@@ -163,7 +208,11 @@ export default function HomePage() {
       {/* Batch Queue Modal */}
       <BatchQueueModal
         isOpen={isBatchOpen}
-        onClose={() => setIsBatchOpen(false)}
+        prefillText={batchPrefill}
+        onClose={() => {
+          setIsBatchOpen(false);
+          setBatchPrefill('');
+        }}
         onDownloadFinished={handleDownloadFinished}
         onSelectResult={(data) => {
           setExtractData(data);

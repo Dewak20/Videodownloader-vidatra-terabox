@@ -29,6 +29,9 @@ export class MultiChunkDownloader {
   private speedSamples: { time: number; bytes: number }[] = [];
   private isRunning = false;
 
+  /** Container actually produced by start(); use it for the file extension */
+  public outputFormat: 'mp4' | 'ts' = 'mp4';
+
   constructor(options: DownloaderOptions) {
     this.segments = options.segments;
     this.initSegmentUrl = options.initSegmentUrl;
@@ -158,8 +161,9 @@ export class MultiChunkDownloader {
 
     // 2. Worker Queue
     let nextIndex = 0;
+    let fatalError: unknown = null;
     const worker = async () => {
-      while (nextIndex < totalSegs) {
+      while (nextIndex < totalSegs && !fatalError) {
         if (this.abortSignal?.aborted) {
           throw new Error('Download cancelled');
         }
@@ -176,17 +180,24 @@ export class MultiChunkDownloader {
         }
 
         const seg = this.segments[currentIndex];
-        let chunkData = await this.fetchChunkWithRetry(seg.url);
+        let chunkData: Uint8Array;
+        try {
+          chunkData = await this.fetchChunkWithRetry(seg.url);
 
-        // Decrypt if segment is encrypted (AES-128)
-        if (seg.key && seg.key.method === 'AES-128') {
-          chunkData = await decryptAes128Segment(
-            chunkData,
-            seg.key.url,
-            seg.key.iv,
-            seg.sequence,
-            (url) => this.getProxyUrl(url)
-          );
+          // Decrypt if segment is encrypted (AES-128)
+          if (seg.key && seg.key.method === 'AES-128') {
+            chunkData = await decryptAes128Segment(
+              chunkData,
+              seg.key.url,
+              seg.key.iv,
+              seg.sequence,
+              (url) => this.getProxyUrl(url)
+            );
+          }
+        } catch (err) {
+          // Stop the other workers instead of letting them keep downloading
+          fatalError = fatalError || err;
+          throw err;
         }
 
         this.downloadedChunks.set(currentIndex, chunkData);
@@ -221,6 +232,8 @@ export class MultiChunkDownloader {
 
     // If user requested raw TS or already fMP4
     if (this.format === 'ts' || initSegmentBytes) {
+      // fMP4 streams (with an init segment) are already MP4 when concatenated
+      this.outputFormat = initSegmentBytes ? 'mp4' : 'ts';
       let totalSize = 0;
       for (const chunk of orderedChunks) totalSize += chunk.byteLength;
       const combined = new Uint8Array(totalSize);
@@ -243,7 +256,8 @@ export class MultiChunkDownloader {
     }
 
     // Transmux TS to MP4
-    const mp4Bytes = await transmuxTsToMp4(orderedChunks);
+    const { bytes: mp4Bytes, isMp4 } = await transmuxTsToMp4(orderedChunks);
+    this.outputFormat = isMp4 ? 'mp4' : 'ts';
 
     this.onProgress({
       status: 'completed',
@@ -252,7 +266,9 @@ export class MultiChunkDownloader {
       totalSegments: totalSegs,
       speedBps: 0,
       etaSeconds: 0,
-      message: 'Conversion completed successfully!',
+      message: isMp4
+        ? 'Conversion completed successfully!'
+        : 'MP4 conversion failed — saved as original .ts file instead.',
     });
 
     return mp4Bytes;

@@ -5,6 +5,18 @@ export interface QualityOption {
   url: string;
 }
 
+/** One video inside a TeraBox folder share */
+export interface FolderFile {
+  id: string;
+  name: string;
+  sizeLabel?: string;
+  duration?: number;
+  thumbnail?: string;
+  folderPath?: string;
+  /** Share URL that selects exactly this file (pass back to /api/extract) */
+  url: string;
+}
+
 export interface StreamExtractResult {
   success: boolean;
   url?: string;
@@ -19,6 +31,10 @@ export interface StreamExtractResult {
   embedUrl?: string;
   qualities?: QualityOption[];
   duration?: number;
+  /** Present when the link is a folder (or multi-file share) */
+  folderTitle?: string;
+  files?: FolderFile[];
+  activeFileId?: string;
   error?: string;
 }
 

@@ -285,8 +285,8 @@ export const VideoPreviewCard: React.FC<VideoPreviewCardProps> = ({
       });
 
       const videoBytes = await downloader.start();
-      const ext = format === 'ts' ? '.ts' : '.mp4';
-      const mime = format === 'ts' ? 'video/mp2t' : 'video/mp4';
+      const ext = downloader.outputFormat === 'ts' ? '.ts' : '.mp4';
+      const mime = downloader.outputFormat === 'ts' ? 'video/mp2t' : 'video/mp4';
       const filename = safeFilename(data.title, data.filecode) + ext;
 
       saveBlob(videoBytes, filename, mime);

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { resolveUrl } from '@/lib/server/hls-parser';
+import { BROWSER_UA, BlockedUrlError, safeFetch } from '@/lib/server/safe-fetch';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -72,8 +73,7 @@ export async function GET(req: NextRequest) {
 
   try {
     const upstreamHeaders: Record<string, string> = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'User-Agent': BROWSER_UA,
       Accept: '*/*',
     };
 
@@ -105,8 +105,6 @@ export async function GET(req: NextRequest) {
           status: 200,
           headers: {
             'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
             'Cache-Control': 'no-cache, no-store, must-revalidate',
           },
         });
@@ -115,10 +113,6 @@ export async function GET(req: NextRequest) {
 
     // For media segments (.ts / fmp4 / mp4): stream directly
     const responseHeaders = new Headers();
-    responseHeaders.set('Access-Control-Allow-Origin', '*');
-    responseHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    responseHeaders.set('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
-    responseHeaders.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
 
     if (contentType) responseHeaders.set('Content-Type', contentType);
     const contentLength = upstreamRes.headers.get('content-length');
@@ -139,6 +133,9 @@ export async function GET(req: NextRequest) {
       headers: responseHeaders,
     });
   } catch (err: any) {
+    if (err instanceof BlockedUrlError) {
+      return new NextResponse(`Blocked: ${err.message}`, { status: 403 });
+    }
     console.error('Proxy stream error:', err);
     return new NextResponse(`Proxy error: ${err?.message || 'Failed to fetch upstream'}`, {
       status: 502,
@@ -168,7 +165,7 @@ async function fetchUpstream(
     const headerTimer = setTimeout(() => controller.abort(), UPSTREAM_HEADER_TIMEOUT_MS);
 
     try {
-      const res = await fetch(targetUrl, {
+      const res = await safeFetch(targetUrl, {
         method: 'GET',
         headers,
         cache: 'no-store',
@@ -186,6 +183,7 @@ async function fetchUpstream(
       return res;
     } catch (err: any) {
       // Header timeout or network reset mid-handshake
+      if (err instanceof BlockedUrlError) throw err;
       lastError = err;
       if (attempt >= UPSTREAM_MAX_RETRIES) {
         throw err;
@@ -196,15 +194,4 @@ async function fetchUpstream(
   }
 
   throw lastError instanceof Error ? lastError : new Error('Upstream fetch failed');
-}
-
-export async function OPTIONS() {
-  return new NextResponse(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-      'Access-Control-Allow-Headers': 'Range, Content-Type, Accept',
-    },
-  });
 }

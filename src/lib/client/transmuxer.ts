@@ -1,7 +1,13 @@
 // In-browser TS to MP4 Transmuxer using mux.js (Lightweight, ~50KB, Zero Wasm overhead)
 import muxjs from 'mux.js';
 
-export function transmuxTsToMp4(tsSegments: Uint8Array[]): Promise<Uint8Array> {
+export interface TransmuxResult {
+  bytes: Uint8Array;
+  /** false when mux.js produced nothing and the raw TS stream is returned instead */
+  isMp4: boolean;
+}
+
+export function transmuxTsToMp4(tsSegments: Uint8Array[]): Promise<TransmuxResult> {
   return new Promise((resolve, reject) => {
     try {
       const transmuxer = new (muxjs.mp4.Transmuxer as any)({
@@ -36,7 +42,7 @@ export function transmuxTsToMp4(tsSegments: Uint8Array[]): Promise<Uint8Array> {
             raw.set(s, offset);
             offset += s.byteLength;
           }
-          resolve(raw);
+          resolve({ bytes: raw, isMp4: false });
           return;
         }
 
@@ -53,7 +59,7 @@ export function transmuxTsToMp4(tsSegments: Uint8Array[]): Promise<Uint8Array> {
           offset += seg.byteLength;
         }
 
-        resolve(combinedMp4);
+        resolve({ bytes: combinedMp4, isMp4: true });
       });
 
       // Push all TS segments into transmuxer
@@ -72,7 +78,7 @@ export function transmuxTsToMp4(tsSegments: Uint8Array[]): Promise<Uint8Array> {
         raw.set(s, offset);
         offset += s.byteLength;
       }
-      resolve(raw);
+      resolve({ bytes: raw, isMp4: false });
     }
   });
 }

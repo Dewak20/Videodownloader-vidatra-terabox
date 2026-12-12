@@ -1,4 +1,5 @@
-import { StreamExtractResult, QualityOption } from '@/types';
+import { StreamExtractResult, QualityOption, FolderFile } from '@/types';
+import { BROWSER_UA } from '../safe-fetch';
 import { parseMasterM3u8 } from '../hls-parser';
 
 export function extractTeraboxKey(url: string): string | null {
@@ -44,14 +45,51 @@ export function isTeraboxUrl(url: string): boolean {
     'freeterabox',
   ];
 
-  return (
-    teraboxDomains.some((d) => lower.includes(d)) ||
-    Boolean(extractTeraboxKey(url))
-  );
+  // Domain match only — bare keys are routed by the caller, so short Vidara
+  // filecodes are not mistaken for TeraBox share keys.
+  return teraboxDomains.some((d) => lower.includes(d));
+}
+
+const TERAVIDEO_API = 'https://teravideo.in/terabox-api/api.php';
+const TERAVIDEO_REFERER = 'https://teravideo.in/';
+
+/** Splits "<share url>#fid=123" into the share URL and the selected file id */
+function splitFileSelector(rawUrl: string): { shareUrl: string; fid: string | null } {
+  const trimmed = rawUrl.trim();
+  const fidMatch = trimmed.match(/[#?&]fid=(\d+)/i);
+  const shareUrl = trimmed.replace(/#.*$/, '').replace(/([?&])fid=\d+&?/i, '$1').replace(/[?&]$/, '');
+  return { shareUrl, fid: fidMatch ? fidMatch[1] : null };
+}
+
+function teravideoMasterUrl(file: any): string {
+  let masterUrl: string = file?.masterUrl || file?.master_url || '';
+  if (masterUrl && !/^https?:/i.test(masterUrl)) {
+    masterUrl = `https://teravideo.in/terabox-api/${masterUrl.replace(/^\/+/, '')}`;
+  }
+  if (!masterUrl && file?.token) {
+    masterUrl = `${TERAVIDEO_API}?action=master_m3u8&token=${encodeURIComponent(file.token)}`;
+  }
+  return masterUrl;
+}
+
+function friendlyTeraVideoError(data: any): string | null {
+  const cat = String(data?.error_category || data?.category || '');
+  const msg = String(data?.error || '');
+  if (cat === 'expired' || data?.upstream_code === 140 || data?.upstream_code === 105) {
+    return 'Link TeraBox ini sudah kedaluwarsa atau dihapus pemiliknya.';
+  }
+  if (cat === 'password_required' || /extraction code|password/i.test(msg)) {
+    return 'Link TeraBox ini dikunci dengan kode/password. Fitur link berpassword belum didukung.';
+  }
+  if (cat === 'file_empty' || /empty/i.test(msg)) {
+    return 'Folder/link TeraBox ini kosong.';
+  }
+  return null;
 }
 
 export async function extractTerabox(rawUrl: string): Promise<StreamExtractResult> {
-  const key = extractTeraboxKey(rawUrl);
+  const { shareUrl, fid } = splitFileSelector(rawUrl);
+  const key = extractTeraboxKey(shareUrl);
   if (!key) {
     return {
       success: false,
@@ -62,45 +100,71 @@ export async function extractTerabox(rawUrl: string): Promise<StreamExtractResul
   const normalizedUrl = `https://1024tera.com/s/${key}`;
   const referer = `https://www.terabox.app/sharing/link?surl=${key.replace(/^1/, '')}`;
 
-  // 1. TIER 1: TeraVideo Stream Resolver (Direct HLS Master Playlist + Multi-Quality)
+  // 1. TIER 1: TeraVideo resolver — handles single files AND folders (returns a file list)
   try {
-    const res = await fetch('https://teravideo.in/terabox-api/api.php?action=resolve', {
+    const res = await fetch(`${TERAVIDEO_API}?action=resolve`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Origin: 'https://teravideo.in',
         Referer: 'https://teravideo.in/terabox-player-online/',
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': BROWSER_UA,
       },
       body: JSON.stringify({ url: normalizedUrl }),
       cache: 'no-store',
-      signal: AbortSignal.timeout(4500),
+      // Folder shares take noticeably longer to list than single files
+      signal: AbortSignal.timeout(20000),
     });
 
     const data = await res.json().catch(() => null);
 
     if (res.ok && data && data.success && data.data) {
-      const activeFile = data.data.active_file || data.data.files?.[0] || {};
-      const title = activeFile.name || data.data.title || `TeraBox_${key}`;
+      const d = data.data;
+
+      if (d.type === 'empty' || d.empty) {
+        return { success: false, error: 'Folder/link TeraBox ini kosong.' };
+      }
+      if (d.type === 'files_only' || d.type === 'archive') {
+        return {
+          success: false,
+          error:
+            'Folder TeraBox ini tidak berisi video yang bisa diputar (hanya dokumen/arsip/file lain).',
+        };
+      }
+
+      const rawFiles: any[] = Array.isArray(d.files) && d.files.length > 0
+        ? d.files
+        : [d.active_file || d.file].filter(Boolean);
+
+      const activeFile =
+        (fid && rawFiles.find((f) => String(f.fs_id) === fid)) ||
+        (!fid && (d.active_file || d.file)) ||
+        rawFiles[0] ||
+        {};
+
+      const files: FolderFile[] = rawFiles
+        .filter((f) => f && f.fs_id !== undefined)
+        .map((f) => ({
+          id: String(f.fs_id),
+          name: String(f.name || f.server_filename || `Video ${f.fs_id}`),
+          sizeLabel: f.sizeFormatted || undefined,
+          duration: Number(f.duration) || undefined,
+          thumbnail: f.thumbnail || undefined,
+          folderPath: f.folder_path || undefined,
+          url: `${shareUrl}#fid=${f.fs_id}`,
+        }));
+
+      const title = activeFile.name || d.title || `TeraBox_${key}`;
       const thumbnail = activeFile.thumbnail || '';
       const duration = activeFile.duration || 0;
-
-      let masterUrl = activeFile.masterUrl || '';
-      if (masterUrl && !masterUrl.startsWith('http')) {
-        masterUrl = `https://teravideo.in/terabox-api/${masterUrl.replace(/^\/+/, '')}`;
-      }
+      const masterUrl = teravideoMasterUrl(activeFile);
 
       if (masterUrl) {
         // Try parsing variant resolutions from the master m3u8
         let qualities: QualityOption[] = [];
         try {
           const m3u8Res = await fetch(masterUrl, {
-            headers: {
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-              Referer: 'https://teravideo.in/',
-            },
+            headers: { 'User-Agent': BROWSER_UA, Referer: TERAVIDEO_REFERER },
             cache: 'no-store',
             signal: AbortSignal.timeout(15000),
           });
@@ -125,39 +189,37 @@ export async function extractTerabox(rawUrl: string): Promise<StreamExtractResul
         }
 
         if (qualities.length === 0) {
-          qualities = [
-            {
-              label: 'Original Stream',
-              resolution: 'Auto',
-              bandwidth: 0,
-              url: masterUrl,
-            },
-          ];
+          qualities = [{ label: 'Original Stream', resolution: 'Auto', bandwidth: 0, url: masterUrl }];
         }
+
+        const isFolder = files.length > 1 || d.type === 'folder' || d.type === 'multi';
 
         return {
           success: true,
           url: rawUrl,
           site: 'terabox',
-          siteName: 'TeraBox HLS Direct',
+          siteName: isFolder ? 'TeraBox Folder' : 'TeraBox HLS Direct',
           title,
           thumbnail,
           filecode: key,
           streamType: 'hls',
           streamingUrl: masterUrl,
-          referer: 'https://teravideo.in/',
+          referer: TERAVIDEO_REFERER,
           embedUrl: normalizedUrl,
           qualities,
           duration,
+          ...(isFolder
+            ? {
+                folderTitle: d.title || 'Folder TeraBox',
+                files,
+                activeFileId: activeFile.fs_id !== undefined ? String(activeFile.fs_id) : undefined,
+              }
+            : {}),
         };
       }
     } else if (data && data.error) {
-      if (data.category === 'expired' || data.upstream_code === 140) {
-        return {
-          success: false,
-          error: 'This TeraBox link has expired or was removed by the owner.',
-        };
-      }
+      const friendly = friendlyTeraVideoError(data);
+      if (friendly) return { success: false, error: friendly };
     }
   } catch (err: any) {
     console.warn('TeraVideo resolver failed, trying Tier 2:', err?.message);
@@ -170,8 +232,7 @@ export async function extractTerabox(rawUrl: string): Promise<StreamExtractResul
     )}`;
     const res = await fetch(fetchUrl, {
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': BROWSER_UA,
         Referer: 'https://teraboxdownloader.pro/',
       },
       cache: 'no-store',
@@ -225,8 +286,7 @@ export async function extractTerabox(rawUrl: string): Promise<StreamExtractResul
 
     const pageRes = await fetch(webUrl, {
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': BROWSER_UA,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
       cache: 'no-store',

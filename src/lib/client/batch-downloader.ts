@@ -209,8 +209,8 @@ export async function downloadSingleVideo(
   });
 
   const videoBytes = await downloader.start();
-  const ext = format === 'ts' ? '.ts' : '.mp4';
-  const mimeType = format === 'ts' ? 'video/mp2t' : 'video/mp4';
+  const ext = downloader.outputFormat === 'ts' ? '.ts' : '.mp4';
+  const mimeType = downloader.outputFormat === 'ts' ? 'video/mp2t' : 'video/mp4';
   const filename = safeFilename(videoTitle, data.filecode) + ext;
 
   saveBlob(videoBytes, filename, mimeType);
@@ -229,7 +229,7 @@ export async function downloadSingleVideo(
     title: videoTitle,
     filename,
     sizeBytes: videoBytes.byteLength,
-    format,
+    format: downloader.outputFormat,
     siteName,
   };
 }
